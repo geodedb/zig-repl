@@ -1,6 +1,6 @@
 .{
     .name = .repl,
-    .version = "0.1.23",
+    .version = "0.1.24",
     .fingerprint = 0xc555ea454f750183,
     .minimum_zig_version = "0.16.0",
     .paths = .{
@@ -19,8 +19,8 @@
         // produced artifact contains zero otel symbols (verified by
         // otel/scripts/verify-consumer-noop.sh).
         .otel = .{
-            .url = "git+https://gitlab.com/devnw/zig/otel.git?ref=v0.1.30#dbf58bae612ef3f5f78c62c130b4c6d63f5aa297",
-            .hash = "otel-0.1.30-B0v3lrGuNQDL0D3_KAb6qK6MaYmz2QeutCp0Sg3SL1H7",
+            .url = "git+https://gitlab.com/devnw/zig/otel.git?ref=v0.1.31#f254b374b66cf2b760fd0c3c7c0def876f31b5d1",
+            .hash = "otel-0.1.31-B0v3lrGuNQCr_MAGkqWs_1wPSupK-qiuZ7lShP69mqIZ",
             .lazy = true,
         },
     },
