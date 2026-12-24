@@ -40,8 +40,14 @@ const PASTE_BUF_SIZE = 4096;
 /// into the next read.
 const PASTE_CARRY_MAX = 5;
 
+/// Bytes requested from the terminal per read.
+const READ_SIZE = 256;
+
+/// One read plus the torn-marker bytes prepended to it.
+const READ_BUF_SIZE = PASTE_CARRY_MAX + READ_SIZE;
+
 /// Safety bound: if `in_bracketed_paste` stays true across more reads than this
-/// without ever seeing a complete end marker, force-exit paste mode so a
+/// without ever seeing a complete end marker, discard the rest of the paste so a
 /// malformed/torn `\x1b[201~` cannot wedge the REPL indefinitely (ADV-001).
 /// A real paste streams its end marker within a handful of reads; 4096 reads of
 /// up-to-256 bytes is ~1 MiB of unterminated paste, far beyond any legitimate
@@ -49,8 +55,8 @@ const PASTE_CARRY_MAX = 5;
 /// the end marker.
 const PASTE_MAX_READS_WITHOUT_END = 4096;
 
-/// Hard cap on total bytes accumulated in a single paste before we force-exit
-/// paste mode (ADV-001). Independent of PASTE_BUF_SIZE flush cycles: this counts
+/// Hard cap on total bytes accumulated in a single paste before we discard the
+/// rest of it (ADV-001). Independent of PASTE_BUF_SIZE flush cycles: this counts
 /// cumulative paste bytes across flushes. 16 MiB is generous for an interactive
 /// paste yet bounded so a stuck end marker cannot grow memory without limit.
 const PASTE_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
@@ -76,21 +82,24 @@ const PasteState = struct {
     reads_in_paste: usize = 0,
     /// Cumulative paste-content bytes seen for the current paste, counted across
     /// flush cycles (so it reflects TOTAL size, not just unflushed `len`). Reset
-    /// to 0 when a paste closes (end marker consumed or force-exit), so it is 0
-    /// at the start of the next paste.
+    /// to 0 when a paste closes or its rest is discarded, so it is 0 at the
+    /// start of the next paste.
     total_bytes: usize = 0,
+    /// The paste exceeded a safety bound: its remaining bytes are dropped until
+    /// the end marker. They must never be taken for keystrokes, because a
+    /// carriage return among them would run a command.
+    discarding: bool = false,
 
-    /// Force-exit paste mode: flush whatever was collected and clear paste
-    /// flags so the prompt recovers. Used by the safety bounds.
-    fn forceExit(self: *PasteState, state: *ReplState, last_action: *KeyAction) void {
+    /// Stop collecting: keep what was collected so far and drop the rest of the
+    /// paste. Paste mode stays on until the end marker. A torn marker in
+    /// `carry` is kept, it may be that end marker.
+    fn startDiscarding(self: *PasteState, state: *ReplState, last_action: *KeyAction) void {
         if (self.len > 0) {
             flushPasteBuffer(state, &self.buf, &self.len, last_action);
         }
-        state.in_bracketed_paste = false;
-        state.paste_strip_leading = false;
+        self.discarding = true;
         self.reads_in_paste = 0;
         self.total_bytes = 0;
-        self.carry_len = 0;
     }
 };
 
@@ -310,6 +319,10 @@ pub const ReplState = struct {
     last_buffer_len: usize = 0,
     last_visual_lines: usize = 0,
     last_cursor_row: usize = 0,
+    /// Input that followed the key ending the previous line in the same read.
+    /// The next line starts with it.
+    pending_input: [READ_BUF_SIZE]u8 = undefined,
+    pending_len: usize = 0,
 
     // Configuration
     prompt: []const u8,
@@ -448,7 +461,7 @@ fn processInput(state: *ReplState) !void {
     const stdin = platform.getStdinHandle();
     // Read buffer plus room to prepend any carried-over torn-marker bytes from
     // the previous read.
-    var buf: [PASTE_CARRY_MAX + 256]u8 = undefined;
+    var buf: [READ_BUF_SIZE]u8 = undefined;
 
     // PasteState is hoisted ABOVE the read loop so paste accumulation and torn
     // markers persist across `read(2)` boundaries (ADV-001 / issue #142).
@@ -458,10 +471,21 @@ fn processInput(state: *ReplState) !void {
         // Read fresh data after any carried-over bytes, so the carry (a torn
         // marker prefix from the previous read) can be re-examined contiguously.
         const carry_len = paste_state.carry_len;
-        const n = try compat.read(stdin, buf[carry_len .. carry_len + 256]);
+        // Input left over from the previous line comes first; there is no carry
+        // yet at that point.
+        const n = if (state.pending_len > 0)
+            takePendingInput(state, &buf)
+        else
+            try compat.read(stdin, buf[carry_len .. carry_len + READ_SIZE]);
         // No new data: leave any carry intact for the next non-empty read
         // rather than reprocessing it in a tight loop.
         if (n == 0) continue;
+
+        if (interruptPaste(state, &paste_state, buf[carry_len..][0..n])) {
+            const stdout = platform.getStdoutHandle();
+            try compat.writeAll(stdout, "\r\n^C\r\n");
+            break :outer;
+        }
 
         // Now that we have fresh bytes, prepend the carry contiguously.
         if (carry_len > 0) {
@@ -497,6 +521,38 @@ fn processInput(state: *ReplState) !void {
     }
 }
 
+/// Way out of a paste whose end marker never arrives: a read of just Ctrl+C
+/// drops the paste and cancels the line. Within a longer read the byte belongs
+/// to the paste. Never quits, unlike Ctrl+C on an empty line: what may still
+/// follow of the paste would go to the parent shell.
+///
+/// `fresh` is what this read returned, without carried-over bytes.
+fn interruptPaste(state: *ReplState, paste_state: *PasteState, fresh: []const u8) bool {
+    if (!state.in_bracketed_paste or !std.mem.eql(u8, fresh, "\x03")) return false;
+    paste_state.* = .{};
+    state.in_bracketed_paste = false;
+    state.paste_strip_leading = false;
+    cancelLine(state);
+    return true;
+}
+
+/// Move the input left over from the previous line into `buf`.
+fn takePendingInput(state: *ReplState, buf: *[READ_BUF_SIZE]u8) usize {
+    const n = state.pending_len;
+    @memcpy(buf[0..n], state.pending_input[0..n]);
+    state.pending_len = 0;
+    return n;
+}
+
+/// True if `action` makes `processInput` leave the current line.
+fn endsLine(state: *const ReplState, action: KeyAction) bool {
+    return switch (action) {
+        .run, .cancel => true,
+        .quit => state.buffer.items.len == 0,
+        else => false,
+    };
+}
+
 /// Process one read's worth of input bytes against the persistent REPL and
 /// paste state. Extracted from `processInput` so it is unit-testable without a
 /// TTY (GAP-0072 / #52): tests feed scripted byte slices and assert on
@@ -506,9 +562,12 @@ fn processInput(state: *ReplState) !void {
 /// prepended). On return, any trailing proper-prefix of a paste marker has been
 /// moved into `paste_state.carry` to be re-examined with the next read.
 ///
+/// Processing stops after a key that ends the line (Enter, Ctrl+C, Ctrl+D); the
+/// bytes after it are kept in `state.pending_input` for the next line.
+///
 /// Paste-mode safety bounds (ADV-001): if paste mode persists across too many
-/// reads with no end marker, or total paste bytes exceed a hard cap, we
-/// force-exit paste mode so a torn/malformed end marker cannot wedge the REPL.
+/// reads with no end marker, or total paste bytes exceed a hard cap, the rest of
+/// the paste is dropped up to its end marker. It never reaches the keymap.
 fn processReadBuffer(
     state: *ReplState,
     paste_state: *PasteState,
@@ -517,20 +576,29 @@ fn processReadBuffer(
 ) !void {
     // Per-read paste-mode safety accounting (ADV-001).
     const was_in_paste = state.in_bracketed_paste;
-    if (was_in_paste) {
+    if (was_in_paste and !paste_state.discarding) {
         paste_state.reads_in_paste += 1;
         if (paste_state.reads_in_paste > PASTE_MAX_READS_WITHOUT_END) {
-            paste_state.forceExit(state, last_action);
+            paste_state.startDiscarding(state, last_action);
         }
     }
 
     // Hold back a trailing proper-prefix of a paste marker so it is not
     // misinterpreted as paste content / a torn escape (ADV-001). The carried
     // bytes are re-examined prepended to the next read.
-    const usable = carryOverSplit(data, paste_state, state.in_bracketed_paste);
+    const usable = carryOverSplit(data, paste_state, endsInPaste(data, state.in_bracketed_paste));
 
     var i: usize = 0;
     while (i < usable) {
+        if (paste_state.discarding) {
+            const end = std.mem.indexOfPos(u8, data[0..usable], i, text_utils.paste_end_marker) orelse break;
+            i = end + text_utils.paste_end_marker.len;
+            paste_state.discarding = false;
+            state.in_bracketed_paste = false;
+            state.paste_strip_leading = false;
+            continue;
+        }
+
         const before = i;
         const was_pasting = state.in_bracketed_paste;
         if (consumeBracketedPaste(data[0..usable], &i, state, &paste_state.buf, &paste_state.len, last_action)) {
@@ -541,7 +609,7 @@ fn processReadBuffer(
                 // resets, so the hard cap reflects TOTAL paste size (ADV-001).
                 if (was_pasting) paste_state.total_bytes += (i - before);
                 if (paste_state.total_bytes > PASTE_MAX_TOTAL_BYTES) {
-                    paste_state.forceExit(state, last_action);
+                    paste_state.startDiscarding(state, last_action);
                 }
             } else {
                 // End marker consumed (or never entered paste): paste closed.
@@ -602,7 +670,26 @@ fn processReadBuffer(
                 state.allocator.free(buf_snap);
             }
         }
+
+        if (endsLine(state, action)) {
+            // Includes a torn marker held back in `carry`.
+            const rest = data[i..];
+            std.debug.assert(rest.len <= state.pending_input.len);
+            @memcpy(state.pending_input[0..rest.len], rest);
+            state.pending_len = rest.len;
+            paste_state.carry_len = 0;
+            return;
+        }
     }
+}
+
+/// True if paste mode is on after all of `data`: its last marker decides.
+fn endsInPaste(data: []const u8, in_paste: bool) bool {
+    const start = std.mem.lastIndexOf(u8, data, text_utils.paste_start_marker);
+    const end = std.mem.lastIndexOf(u8, data, text_utils.paste_end_marker);
+    if (start == null and end == null) return in_paste;
+    if (start == null) return false;
+    return end == null or start.? > end.?;
 }
 
 /// Returns the number of leading bytes of `data` that are safe to process now.
@@ -611,7 +698,8 @@ fn processReadBuffer(
 /// `paste_state.carry` and excluded so the torn marker can be re-assembled with
 /// the next read (ADV-001).
 ///
-/// `in_paste` selects the conservative handling of a lone trailing `\x1b`:
+/// `in_paste` (the mode at the end of `data`) selects the conservative handling
+/// of a lone trailing `\x1b`:
 /// outside paste mode a bare ESC is processed immediately (preserving the
 /// terminal's existing ESC-key latency, important for vi mode-switching); in
 /// paste mode it is held back because it may begin a torn end marker.
@@ -637,8 +725,8 @@ fn carryOverSplit(data: []const u8, paste_state: *PasteState, in_paste: bool) us
             paste_state.carry_len = tail.len;
             return p;
         }
-        // ESC found but not a marker prefix: leave it for normal parsing.
-        break;
+        // ESC found but not a marker prefix: leave it for normal parsing. A
+        // later ESC may still begin a torn marker.
     }
     return data.len;
 }
@@ -752,6 +840,7 @@ fn resetLineState(state: *ReplState) void {
     state.buffer.clearRetainingCapacity();
     state.cursor = 0;
     state.undo_stack.clear();
+    state.completion_ctx.reset();
     state.last_visual_lines = 0;
     state.last_cursor_row = 0;
     state.content_changed = true;
@@ -821,6 +910,11 @@ fn flushPasteBuffer(
     paste_len: *usize,
     last_action: *KeyAction,
 ) void {
+    // Also when the insert below fails, or the next byte would be written past
+    // the end of the full buffer.
+    defer paste_len.* = 0;
+    // The paste moves the cursor and shifts the word being completed.
+    state.completion_ctx.reset();
     const data = paste_buf[0..paste_len.*];
     const sanitized = sanitizePasteContent(data);
     if (sanitized.len > 0) {
@@ -843,7 +937,6 @@ fn flushPasteBuffer(
         state.content_changed = true;
         last_action.* = .insert;
     }
-    paste_len.* = 0;
 }
 
 /// Append current buffer to multi-line buffer, handling continuation.
@@ -929,6 +1022,13 @@ fn handleCommandSubmission(state: *ReplState) !void {
     }
 }
 
+/// Drop the current line and any continued lines before it.
+fn cancelLine(state: *ReplState) void {
+    state.is_continuation = false;
+    state.multi_line_buffer.clearRetainingCapacity();
+    resetLineState(state);
+}
+
 /// Handle the .cancel action: Ctrl+C behavior.
 fn handleCancellation(state: *ReplState) !void {
     const stdout = platform.getStdoutHandle();
@@ -936,9 +1036,7 @@ fn handleCancellation(state: *ReplState) !void {
         try compat.writeAll(stdout, "\r\n^C\r\n");
         state.quit_requested = true;
     } else {
-        state.is_continuation = false;
-        state.multi_line_buffer.clearRetainingCapacity();
-        resetLineState(state);
+        cancelLine(state);
         try compat.writeAll(stdout, "\r\n^C\r\n");
     }
 }
@@ -975,7 +1073,10 @@ fn processAction(state: *ReplState, action: KeyAction) !void {
         state.content_changed = true;
     }
 
-    if (content_modifying and action != .complete) {
+    // Every other action may move the cursor or replace the buffer (vi operators
+    // do it in the keymap and return .none), and cycling through the candidates
+    // relies on `word_start` and the cursor still enclosing the completed word.
+    if (action != .complete) {
         state.completion_ctx.reset();
     }
 
@@ -1928,6 +2029,10 @@ fn feedBatches(state: *ReplState, paste_state: *PasteState, batches: []const []c
     var last_action: KeyAction = .none;
     var combined: [PASTE_CARRY_MAX + 4096]u8 = undefined;
     for (batches) |batch| {
+        if (interruptPaste(state, paste_state, batch)) {
+            last_action = .cancel;
+            continue;
+        }
         const carry_len = paste_state.carry_len;
         std.debug.assert(carry_len + batch.len <= combined.len);
         if (carry_len > 0) {
@@ -2055,7 +2160,16 @@ test "ADV-001: torn start marker across reads is reassembled" {
     try std.testing.expectEqualStrings("hi", state.buffer.items);
 }
 
-test "ADV-001: safety bound force-exits paste mode when end marker never arrives" {
+/// Open a paste and feed single-byte reads until its rest is being discarded.
+fn exceedPasteReads(state: *ReplState, paste_state: *PasteState) !void {
+    _ = try feedBatches(state, paste_state, &.{"\x1b[200~"});
+    var last_action: KeyAction = .none;
+    for (0..PASTE_MAX_READS_WITHOUT_END) |_| {
+        try processReadBuffer(state, paste_state, "z", &last_action);
+    }
+}
+
+test "ADV-001: rest of an oversized paste is dropped up to the end marker" {
     const allocator = std.testing.allocator;
     var hist = try history_mod.HistoryStore.init(allocator, null, false);
     defer hist.deinit();
@@ -2063,26 +2177,203 @@ test "ADV-001: safety bound force-exits paste mode when end marker never arrives
     defer state.deinit();
     var paste_state = PasteState{};
 
-    // Open a paste, then feed many reads of content with NO end marker.
-    _ = try feedBatches(&state, &paste_state, &.{"\x1b[200~"});
-    try std.testing.expectEqual(true, state.in_bracketed_paste);
+    try exceedPasteReads(&state, &paste_state);
 
-    // Drive past PASTE_MAX_READS_WITHOUT_END reads of plain content.
-    var last_action: KeyAction = .none;
-    var k: usize = 0;
-    while (k <= PASTE_MAX_READS_WITHOUT_END + 1) : (k += 1) {
-        try processReadBuffer(&state, &paste_state, "z", &last_action);
-        if (!state.in_bracketed_paste) break;
+    // Nothing of the rest acts as a keystroke, however many reads it takes.
+    for ([_][]const u8{ "cmd\r\r\r", "\x03\r", "a\x03b\r", "\x04" }) |batch| {
+        try std.testing.expect(try feedBatches(&state, &paste_state, &.{batch}) != .run);
+        try std.testing.expectEqual(true, state.in_bracketed_paste);
     }
+    try std.testing.expectEqual(@as(usize, PASTE_MAX_READS_WITHOUT_END), state.buffer.items.len);
+    try std.testing.expect(std.mem.allEqual(u8, state.buffer.items, 'z'));
 
-    // The REPL must have recovered rather than wedging forever.
+    // After the end marker keys work again, also in the same read.
+    _ = try feedBatches(&state, &paste_state, &.{"x\r\x1b[201~Q"});
     try std.testing.expectEqual(false, state.in_bracketed_paste);
-
-    // A subsequent normal keystroke is processed, not swallowed.
-    const before_len = state.buffer.items.len;
-    try processReadBuffer(&state, &paste_state, "Q", &last_action);
-    try std.testing.expectEqual(before_len + 1, state.buffer.items.len);
+    try std.testing.expectEqual(@as(usize, PASTE_MAX_READS_WITHOUT_END + 1), state.buffer.items.len);
     try std.testing.expectEqual(@as(u8, 'Q'), state.buffer.items[state.buffer.items.len - 1]);
+
+    // The next paste is collected as usual.
+    state.buffer.clearRetainingCapacity();
+    state.cursor = 0;
+    _ = try feedBatches(&state, &paste_state, &.{"\x1b[200~next\x1b[201~"});
+    try std.testing.expectEqualStrings("next", state.buffer.items);
+}
+
+test "ADV-001: end marker torn at any byte ends a discarded paste" {
+    const allocator = std.testing.allocator;
+    var hist = try history_mod.HistoryStore.init(allocator, null, false);
+    defer hist.deinit();
+
+    const end_marker = text_utils.paste_end_marker;
+    for (1..end_marker.len) |split| {
+        var state = createTestState(allocator, &hist);
+        defer state.deinit();
+        var paste_state = PasteState{};
+        _ = try feedBatches(&state, &paste_state, &.{"\x1b[200~"});
+        // The byte limit is reached in the read that holds the first part.
+        paste_state.total_bytes = PASTE_MAX_TOTAL_BYTES;
+
+        var first: [8]u8 = undefined;
+        @memcpy(first[0..2], "zz");
+        @memcpy(first[2..][0..split], end_marker[0..split]);
+        var second: [8]u8 = undefined;
+        const tail = end_marker[split..];
+        @memcpy(second[0..tail.len], tail);
+        second[tail.len] = 'Q';
+
+        _ = try feedBatches(&state, &paste_state, &.{ first[0 .. 2 + split], second[0 .. tail.len + 1] });
+        try std.testing.expectEqual(false, state.in_bracketed_paste);
+        try std.testing.expectEqualStrings("zQ", state.buffer.items);
+    }
+}
+
+test "ADV-001: Ctrl+C alone in a read ends a paste without end marker" {
+    const allocator = std.testing.allocator;
+    var hist = try history_mod.HistoryStore.init(allocator, null, false);
+    defer hist.deinit();
+
+    // Before and after the size limit, also with a torn marker held back.
+    for ([_]bool{ false, true }) |oversized| {
+        for ([_][]const u8{ "abc\r", "abc\r\x1b[20" }) |content| {
+            var state = createTestState(allocator, &hist);
+            defer state.deinit();
+            state.is_continuation = true;
+            var paste_state = PasteState{};
+            _ = try feedBatches(&state, &paste_state, &.{"typed\x1b[200~"});
+            if (oversized) paste_state.total_bytes = PASTE_MAX_TOTAL_BYTES;
+
+            // Part of a longer read: still content.
+            _ = try feedBatches(&state, &paste_state, &.{ content, "x\x03\r", content });
+            try std.testing.expectEqual(true, state.in_bracketed_paste);
+            try std.testing.expectEqual(oversized, paste_state.discarding);
+
+            const action = try feedBatches(&state, &paste_state, &.{"\x03"});
+            try std.testing.expectEqual(KeyAction.cancel, action);
+            try std.testing.expectEqual(false, state.in_bracketed_paste);
+            try std.testing.expectEqual(false, state.quit_requested);
+            try std.testing.expectEqual(false, state.is_continuation);
+            try std.testing.expectEqualStrings("", state.buffer.items);
+
+            // The prompt works again, and nothing of the paste is left.
+            try std.testing.expectEqual(KeyAction.run, try feedBatches(&state, &paste_state, &.{"ls\r"}));
+            try std.testing.expectEqualStrings("ls", state.buffer.items);
+        }
+    }
+}
+
+test "ADV-001: torn end marker is recognised after another ESC and in the first read" {
+    const allocator = std.testing.allocator;
+    var hist = try history_mod.HistoryStore.init(allocator, null, false);
+    defer hist.deinit();
+
+    const cases = [_][2][]const u8{
+        // An ESC in the content directly before the torn marker.
+        .{ "\x1b[200~abc\x1b\x1b[2", "01~d" },
+        // The paste starts in the same read that ends with the marker's ESC.
+        .{ "\x1b[200~abc\x1b", "[201~d" },
+    };
+    for (cases) |batches| {
+        var state = createTestState(allocator, &hist);
+        defer state.deinit();
+        var paste_state = PasteState{};
+        _ = try feedBatches(&state, &paste_state, &batches);
+        try std.testing.expectEqual(false, state.in_bracketed_paste);
+        try std.testing.expectEqualStrings("abcd", state.buffer.items);
+    }
+}
+
+test "consumeBracketedPaste: failed flush of a full buffer stays in bounds" {
+    const allocator = std.testing.allocator;
+    var hist = try history_mod.HistoryStore.init(allocator, null, false);
+    defer hist.deinit();
+    var state = createTestState(allocator, &hist);
+    defer state.deinit();
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    state.allocator = failing.allocator();
+    var paste_state = PasteState{};
+
+    const content = [_]u8{'A'} ** (PASTE_BUF_SIZE + 1);
+    _ = try feedBatches(&state, &paste_state, &.{ "\x1b[200~", &content, "\x1b[201~" });
+    try std.testing.expectEqual(@as(usize, 0), state.buffer.items.len);
+}
+
+/// Completes any word to "bar", then "bazaar".
+fn completeTestWord(_: []const u8, ctx: *completion.CompletionContext) void {
+    ctx.addCandidate("bar") catch return;
+    ctx.addCandidate("bazaar") catch return;
+}
+
+test "processReadBuffer: every action but completion ends the candidate cycle" {
+    const allocator = std.testing.allocator;
+    var hist = try history_mod.HistoryStore.init(allocator, null, true);
+    defer hist.deinit();
+    try hist.append("x");
+
+    const Case = struct { keys: []const u8, expected: []const u8 };
+    const cases = [_]Case{
+        // Tab twice cycles.
+        .{ .keys = "foo ba\t\t", .expected = "foo bazaar" },
+        // Cursor moved before the word: Ctrl+A, then a new completion there.
+        .{ .keys = "foo ba\t\x01\t", .expected = "barfoo bar" },
+        .{ .keys = "foo ba\t\x1b[D\x1b[D\x1b[D\x1b[D\t", .expected = "bar bar" },
+        // Shorter buffer from the history.
+        .{ .keys = "foo ba\t\x1b[A\t", .expected = "bar" },
+        // Pasted text belongs to the word completed next.
+        .{ .keys = "foo ba\t\x1b[200~q\x1b[201~\t", .expected = "foo bar" },
+    };
+    for (cases) |case| {
+        var state = createTestState(allocator, &hist);
+        defer state.deinit();
+        state.complete_fn = completeTestWord;
+        var paste_state = PasteState{};
+        _ = try feedBatches(&state, &paste_state, &.{case.keys});
+        try std.testing.expectEqualStrings(case.expected, state.buffer.items);
+    }
+}
+
+test "processReadBuffer: vi edits end the candidate cycle" {
+    const allocator = std.testing.allocator;
+    var hist = try history_mod.HistoryStore.init(allocator, null, false);
+    defer hist.deinit();
+    var state = createTestState(allocator, &hist);
+    defer state.deinit();
+    state.keymap = .vi;
+    state.complete_fn = completeTestWord;
+    var paste_state = PasteState{};
+
+    // Tab in normal mode, then an operator that empties the buffer inside the
+    // keymap and returns .none.
+    _ = try feedBatches(&state, &paste_state, &.{ "foo ba", "\x1b", "\t", "dd" });
+    try std.testing.expectEqualStrings("", state.buffer.items);
+    _ = try feedBatches(&state, &paste_state, &.{"\t"});
+    try std.testing.expectEqualStrings("bar", state.buffer.items);
+}
+
+test "processReadBuffer: input after a line-ending key is kept for the next line" {
+    const allocator = std.testing.allocator;
+    var hist = try history_mod.HistoryStore.init(allocator, null, false);
+    defer hist.deinit();
+    var state = createTestState(allocator, &hist);
+    defer state.deinit();
+    var paste_state = PasteState{};
+
+    // The read ends with a torn paste marker, which is part of the rest.
+    var last = try feedBatches(&state, &paste_state, &.{"one\rtwo\x03three\r\x1b[20"});
+    try std.testing.expectEqual(KeyAction.run, last);
+    try std.testing.expectEqualStrings("one", state.buffer.items);
+    try std.testing.expectEqual(@as(usize, 0), paste_state.carry_len);
+
+    const Expected = struct { action: KeyAction, line: []const u8 };
+    for ([_]Expected{ .{ .action = .cancel, .line = "two" }, .{ .action = .run, .line = "three" } }) |expected| {
+        resetLineState(&state);
+        var buf: [READ_BUF_SIZE]u8 = undefined;
+        last = .none;
+        try processReadBuffer(&state, &paste_state, buf[0..takePendingInput(&state, &buf)], &last);
+        try std.testing.expectEqual(expected.action, last);
+        try std.testing.expectEqualStrings(expected.line, state.buffer.items);
+    }
+    try std.testing.expectEqualStrings("\x1b[20", state.pending_input[0..state.pending_len]);
 }
 
 test "ADV-001: lone trailing ESC outside paste is handled immediately (not carried)" {
