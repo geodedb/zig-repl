@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Tab completion, bracketed paste and several lines in one read handle the edit buffer consistently (SONNY-8484).
 - Ctrl+C also cancels the line while a bracketed paste is open (SONNY-8484).
+- History and undo keep the line and the cursor when memory runs out (SONNY-8484).
 
 ## [0.1.25] - 2026-12-21
 

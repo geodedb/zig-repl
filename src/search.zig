@@ -14,7 +14,7 @@ const text_utils = @import("text_utils.zig");
 const core = @import("core.zig");
 const input_mod = @import("input.zig");
 
-const appendHistoryFiltered = text_utils.appendHistoryFiltered;
+const replaceWithHistoryFiltered = text_utils.replaceWithHistoryFiltered;
 
 /// Run the interactive reverse-incremental search loop.
 /// Reads from stdin, searching history as the user types. Exits on
@@ -96,8 +96,7 @@ pub fn handleSearch(state: *core.ReplState) void {
         // Find in history (after processing all bytes in this read batch)
         var found = false;
         if (state.history.searchBackward(state.search_buffer.items, state.history_index)) |result| {
-            state.buffer.clearRetainingCapacity();
-            appendHistoryFiltered(&state.buffer, state.allocator, result.entry) catch {
+            replaceWithHistoryFiltered(&state.buffer, state.allocator, result.entry) catch {
                 state.searching = false;
                 break :outer;
             };

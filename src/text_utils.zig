@@ -279,6 +279,14 @@ pub fn appendHistoryFiltered(buffer: *std.ArrayList(u8), allocator: std.mem.Allo
     }
 }
 
+/// Like `appendHistoryFiltered`, but replaces the contents of `buffer`.
+/// If memory runs out, `buffer` keeps its old contents.
+pub fn replaceWithHistoryFiltered(buffer: *std.ArrayList(u8), allocator: std.mem.Allocator, entry: []const u8) !void {
+    try buffer.ensureTotalCapacity(allocator, entry.len);
+    buffer.clearRetainingCapacity();
+    try appendHistoryFiltered(buffer, allocator, entry);
+}
+
 /// Canonical 7-bit bracketed-paste markers (ESC [ 200~ / ESC [ 201~).
 pub const paste_start_marker = "\x1b[200~";
 pub const paste_end_marker = "\x1b[201~";

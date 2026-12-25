@@ -26,7 +26,6 @@ const observability = @import("observability");
 const findWordStart = text_utils.findWordStart;
 const findWordEnd = text_utils.findWordEnd;
 const isUnsafeControlChar = text_utils.isUnsafeControlChar;
-const appendHistoryFiltered = text_utils.appendHistoryFiltered;
 const sanitizePasteContent = text_utils.sanitizePasteContent;
 
 /// Size of the fixed buffer used for batching terminal render output.
@@ -1141,26 +1140,14 @@ fn processAction(state: *ReplState, action: KeyAction) !void {
         },
         .history_prev => {
             if (state.history.entries.items.len > 0) {
-                if (state.history_index) |idx| {
-                    if (idx > 0) state.history_index = idx - 1;
-                } else {
-                    state.history_index = state.history.entries.items.len - 1;
-                }
-
-                if (state.history_index) |idx| {
-                    state.buffer.clearRetainingCapacity();
-                    try appendHistoryFiltered(&state.buffer, state.allocator, state.history.entries.items[idx]);
-                    state.cursor = state.buffer.items.len;
-                }
+                const idx = if (state.history_index) |idx| idx -| 1 else state.history.entries.items.len - 1;
+                try showHistoryEntry(state, idx);
             }
         },
         .history_next => {
             if (state.history_index) |idx| {
                 if (idx < state.history.entries.items.len - 1) {
-                    state.history_index = idx + 1;
-                    state.buffer.clearRetainingCapacity();
-                    try appendHistoryFiltered(&state.buffer, state.allocator, state.history.entries.items[idx + 1]);
-                    state.cursor = state.buffer.items.len;
+                    try showHistoryEntry(state, idx + 1);
                 } else {
                     state.history_index = null;
                     state.buffer.clearRetainingCapacity();
@@ -1170,18 +1157,12 @@ fn processAction(state: *ReplState, action: KeyAction) !void {
         },
         .history_first => {
             if (state.history.entries.items.len > 0) {
-                state.history_index = 0;
-                state.buffer.clearRetainingCapacity();
-                try appendHistoryFiltered(&state.buffer, state.allocator, state.history.entries.items[0]);
-                state.cursor = state.buffer.items.len;
+                try showHistoryEntry(state, 0);
             }
         },
         .history_last => {
             if (state.history.entries.items.len > 0) {
-                state.history_index = state.history.entries.items.len - 1;
-                state.buffer.clearRetainingCapacity();
-                try appendHistoryFiltered(&state.buffer, state.allocator, state.history.entries.items[state.history_index.?]);
-                state.cursor = state.buffer.items.len;
+                try showHistoryEntry(state, state.history.entries.items.len - 1);
             }
         },
         .search => {
@@ -1196,13 +1177,12 @@ fn processAction(state: *ReplState, action: KeyAction) !void {
         },
         .undo => {
             if (state.undo_stack.pop()) |entry| {
+                defer state.allocator.free(entry.buffer);
+                // Reserve first: after a failure the line must still match the cursor.
+                state.buffer.ensureTotalCapacity(state.allocator, entry.buffer.len) catch return;
                 state.buffer.clearRetainingCapacity();
-                state.buffer.appendSlice(state.allocator, entry.buffer) catch {
-                    state.allocator.free(entry.buffer);
-                    return;
-                };
+                state.buffer.appendSliceAssumeCapacity(entry.buffer);
                 state.cursor = entry.cursor;
-                state.allocator.free(entry.buffer);
             }
         },
         .clear_screen => {
@@ -1220,6 +1200,13 @@ fn processAction(state: *ReplState, action: KeyAction) !void {
     {
         state.last_was_kill = false;
     }
+}
+
+/// Replace the edit buffer by a history entry. On error nothing changes.
+fn showHistoryEntry(state: *ReplState, idx: usize) !void {
+    try text_utils.replaceWithHistoryFiltered(&state.buffer, state.allocator, state.history.entries.items[idx]);
+    state.cursor = state.buffer.items.len;
+    state.history_index = idx;
 }
 
 /// Remove one level of leading indentation (tab or up to 4 spaces) from
@@ -1896,6 +1883,39 @@ test "processAction: undo with empty stack is no-op" {
     try processAction(&state, .undo);
     try std.testing.expectEqualStrings("hello", state.buffer.items);
     try std.testing.expectEqual(@as(usize, 5), state.cursor);
+}
+
+test "processAction: running out of memory leaves line and cursor unchanged" {
+    const allocator = std.testing.allocator;
+    var hist = try history_mod.HistoryStore.init(allocator, null, true);
+    defer hist.deinit();
+    const long = "x" ** 1000;
+    try hist.append(long ++ "1");
+    try hist.append(long ++ "2");
+    try hist.append(long ++ "3");
+
+    for ([_]KeyAction{ .history_prev, .history_next, .history_first, .history_last, .undo }) |action| {
+        var state = createTestState(allocator, &hist);
+        defer state.deinit();
+        try state.buffer.appendSlice(allocator, "hello");
+        state.cursor = 5;
+        state.history_index = 1;
+        try state.undo_stack.push(long, long.len);
+
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+        state.allocator = failing.allocator();
+        processAction(&state, action) catch |err| try std.testing.expectEqual(error.OutOfMemory, err);
+        state.allocator = allocator;
+
+        try std.testing.expect(failing.has_induced_failure);
+        try std.testing.expectEqualStrings("hello", state.buffer.items);
+        try std.testing.expectEqual(@as(usize, 5), state.cursor);
+        try std.testing.expectEqual(@as(?usize, 1), state.history_index);
+
+        // The next key works on a consistent state.
+        try processAction(&state, .backspace);
+        try std.testing.expectEqualStrings("hell", state.buffer.items);
+    }
 }
 
 test "processAction: run, cancel, quit are no-ops" {
