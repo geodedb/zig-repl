@@ -7,36 +7,36 @@ default:
   tags: [container-build, linux, amd64]
 
 include:
-  - component: gitlab.devnw.com/platform/ci-catalog/mr-policy@v1.64.2
+  - component: gitlab.devnw.com/platform/ci-catalog/mr-policy@v1.71.0
     inputs:
       image: registry.devnw.com/platform/ci-catalog/signing@sha256:405efbbaeddf74d176b399ac470d574eb92e548b2d5481f0897c50c559df798c
   - project: platform/ci-catalog
     file: /workflow.yml
-    ref: v1.64.2
+    ref: v1.71.0
   # Security scanning
-  - component: gitlab.devnw.com/platform/ci-catalog/security-gitleaks@v1.58.0
+  - component: gitlab.devnw.com/platform/ci-catalog/security-gitleaks@v1.71.0
     inputs:
       tags: [container-build, linux, amd64]
 
   # Code quality
-  - component: gitlab.devnw.com/platform/ci-catalog/zig-format@v1.58.0
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-format@v1.71.0
     inputs:
       tags: [container-build, linux, amd64]
 
   # SBOM
-  - component: gitlab.devnw.com/platform/ci-catalog/sbom-generate@v1.58.0
+  - component: gitlab.devnw.com/platform/ci-catalog/sbom-generate@v1.71.0
     inputs:
       tags: [container-build, linux, amd64]
-  - component: gitlab.devnw.com/platform/ci-catalog/sbom-scan@v1.58.0
+  - component: gitlab.devnw.com/platform/ci-catalog/sbom-scan@v1.71.0
     inputs:
       tags: [container-build, linux, amd64]
 
   # Release
-  - component: gitlab.devnw.com/platform/ci-catalog/release-semantic@v1.58.0
+  - component: gitlab.devnw.com/platform/ci-catalog/release-semantic@v1.71.0
     inputs:
       tags: [container-build, linux, amd64]
       release_auth: job_token
-  - component: gitlab.devnw.com/platform/ci-catalog/zig-version-tag-check@v1.58.0
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-version-tag-check@v1.71.0
     inputs:
       tags: [container-build, linux, amd64]
 
@@ -215,7 +215,7 @@ hook-env-regression:
 # SONNY-4848: verify the filtered package contains all declared build inputs.
 test-source-package:
   stage: test
-  image: debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+  image: debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
   before_script:
     - *install-zig
     - apt-get update -qq && apt-get install -y --no-install-recommends git python3
